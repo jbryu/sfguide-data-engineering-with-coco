@@ -67,16 +67,45 @@ jobs:
           curl -LsS https://ai.snowflake.com/static/cc-scripts/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
+      # Steps 1-2 of the dbt-review agent (git diff + dbt build) run here rather than
+      # through the agent's bash tool, which headless mode won't approve reliably.
+      - name: Find changed models and build them
+        env:
+          BASE_REF: ${{ github.base_ref || 'main' }}
+        run: |
+          mkdir -p review-input
+          git diff --name-only --diff-filter=d "origin/${BASE_REF}...HEAD" -- 'dbt/models/*.sql' \
+            > review-input/changed_models.txt || true
+          echo "Changed models:"; cat review-input/changed_models.txt
+          : > review-input/build_results.txt
+          while read -r f; do
+            [ -n "$f" ] || continue
+            model=$(basename "$f" .sql)
+            if dbt build --select "$model" --project-dir dbt --profiles-dir ~/.dbt \
+                 > "review-input/build_${model}.log" 2>&1; then
+              echo "$model: PASS" >> review-input/build_results.txt
+            else
+              echo "$model: FAIL (see review-input/build_${model}.log)" >> review-input/build_results.txt
+            fi
+          done < review-input/changed_models.txt
+          cat review-input/build_results.txt
+
       - name: Run dbt-review agent
         run: |
           # Inline the agent's instructions (minus frontmatter) so the review doesn't
           # depend on the CLI discovering the repo plugin in CI.
           AGENT=.cortex/plugins/coco-de-guide/agents/dbt-review.md
-          PROMPT="Review the changes in this PR by following these instructions exactly:"
+          PROMPT="Review the changes in this PR by following these instructions."
+          PROMPT="$PROMPT Steps 1 and 2 have already been run for you: the changed models are listed in"
+          PROMPT="$PROMPT review-input/changed_models.txt, and dbt build results are in"
+          PROMPT="$PROMPT review-input/build_results.txt with full logs in review-input/build_<model>.log."
+          PROMPT="$PROMPT Do not run shell commands; read those files and the model, _schema.yml and"
+          PROMPT="$PROMPT _sources.yml files, then do step 3 and produce the report."
           PROMPT="$PROMPT"$'\n\n'"$(awk 'f>=2; /^---$/{f++}' "$AGENT")"
-          # Headless runs deny any tool that isn't pre-approved.
+          # Read-only file tools only; bash is not needed and stays unavailable.
           cortex --print "$PROMPT" \
-            --allowed-tools "Bash(git *),Bash(dbt *),read,grep,glob" \
+            --allowed-tools "read,grep,glob" \
+            --disallowed-tools "bash" \
             > review.md 2> cortex.log || true
           cat cortex.log
 
